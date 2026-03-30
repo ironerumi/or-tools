@@ -1,8 +1,15 @@
 # ref: https://github.com/docker-library/official-images
-name: amd64 Web
+name: amd64 Web (WASM)
 
-# still experimental
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ortools/wasm/**'
+      - 'ortools/sat/**'
+      - 'ortools/linear_solver/**'
+      - 'cmake/docker/web/**'
+      - '.github/workflows/amd64_web.yml'
 
 concurrency:
   group: ${{github.workflow}}-${{github.ref}}
@@ -10,19 +17,47 @@ concurrency:
 
 jobs:
   emscripten:
-    name: amd64•Linux•Emscripten
+    name: amd64•Linux•Emscripten•WASM
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
-    - name: Check docker
+
+    - name: Build WASM module
       run: |
-        docker info
-        docker buildx ls
-    - name: Build env image
-      run: make --directory=cmake web_env
-    - name: Build devel project
-      run: make --directory=cmake web_devel
-    - name: Build project
-      run: make --directory=cmake web_build
-    - name: Test project
-      run: make --directory=cmake web_test
+        docker build --progress=plain \
+          --target=build \
+          --tag ortools:web_build \
+          -f cmake/docker/web/Dockerfile .
+
+    - name: Extract artifacts and report size
+      run: |
+        CONTAINER_ID=$(docker create ortools:web_build)
+        mkdir -p wasm-artifacts
+        docker cp $CONTAINER_ID:/home/project/build/ortools/wasm/ortools_wasm.mjs wasm-artifacts/
+        docker cp $CONTAINER_ID:/home/project/build/ortools/wasm/ortools_wasm.wasm wasm-artifacts/
+        # Try to get optimized version if it exists
+        docker cp $CONTAINER_ID:/home/project/build/ortools/wasm/ortools_wasm.opt.wasm wasm-artifacts/ 2>/dev/null || true
+        docker rm $CONTAINER_ID
+
+        echo "=== WASM Artifact Sizes ==="
+        ls -lh wasm-artifacts/
+        GZIP_SIZE=$(gzip -c wasm-artifacts/ortools_wasm.wasm | wc -c)
+        echo "Gzipped WASM: $(echo "$GZIP_SIZE" | awk '{printf "%.2f MB", $1/1048576}')"
+        if [ -f wasm-artifacts/ortools_wasm.opt.wasm ]; then
+          OPT_GZIP=$(gzip -c wasm-artifacts/ortools_wasm.opt.wasm | wc -c)
+          echo "Gzipped optimized WASM: $(echo "$OPT_GZIP" | awk '{printf "%.2f MB", $1/1048576}')"
+        fi
+
+    - name: Run integration tests
+      run: |
+        cd wasm-artifacts
+        node --experimental-vm-modules ../ortools/wasm/test/solve_test.mjs
+      env:
+        ORTOOLS_WASM_BUILD_DIR: ./wasm-artifacts
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: ortools-wasm
+        path: wasm-artifacts/
+        retention-days: 30

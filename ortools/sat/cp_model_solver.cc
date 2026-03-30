@@ -1214,7 +1214,10 @@ class FullProblemSolver : public SubSolver {
   bool previous_task_is_completed_ ABSL_GUARDED_BY(mutex_) = true;
 };
 
-#if ORTOOLS_TARGET_OS_SUPPORTS_THREADS
+// Note: The ORTOOLS_TARGET_OS_SUPPORTS_THREADS guard was removed here to
+// enable interleave_search on Emscripten/WASM. All subsolver classes compile
+// on portable platforms since they use absl::Mutex (stubbed to no-op) and
+// DeterministicLoop/NonDeterministicLoop fall back to SequentialLoop.
 
 class FeasibilityPumpSolver : public SubSolver {
  public:
@@ -2222,8 +2225,6 @@ void SolveCpModelParallel(SharedClasses* shared, Model* global_model) {
   LaunchSubsolvers(global_model, shared, subsolvers, name_filter.AllIgnored());
 }
 
-#endif  // ORTOOLS_TARGET_OS_SUPPORTS_THREADS
-
 // If the option use_sat_inprocessing is true, then before post-solving a
 // solution, we need to make sure we add any new clause required for postsolving
 // to the mapping_model.
@@ -3034,15 +3035,10 @@ CpSolverResponse SolveCpModel(const CpModelProto& model_proto, Model* model) {
   }
 
   if (!model->GetOrCreate<TimeLimit>()->LimitReached()) {
-#if ORTOOLS_TARGET_OS_SUPPORTS_THREADS
     if (params.num_workers() > 1 || params.interleave_search() ||
         !params.subsolvers().empty() || !params.filter_subsolvers().empty() ||
         params.use_ls_only()) {
       SolveCpModelParallel(&shared, model);
-#else   // ORTOOLS_TARGET_OS_SUPPORTS_THREADS
-    if (/* DISABLES CODE */ (false)) {
-      // We ignore the multithreading parameter in this case.
-#endif  // ORTOOLS_TARGET_OS_SUPPORTS_THREADS
     } else {
       shared_response_manager->SetUpdateGapIntegralOnEachChange(true);
 

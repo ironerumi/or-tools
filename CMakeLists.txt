@@ -448,6 +448,11 @@ include(cpp)
 include(flatzinc)
 include(glop)
 
+# WASM/Embind target (only when building with Emscripten)
+if(EMSCRIPTEN)
+  add_subdirectory(ortools/wasm)
+endif()
+
 include(python)
 include(java)
 include(dotnet)
