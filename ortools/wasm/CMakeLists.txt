@@ -17,8 +17,10 @@ target_link_options(ortools_wasm PRIVATE
   -sMODULARIZE=1
   -sEXPORT_ES6=1
   -sEXPORT_NAME=createSolverModule
-  # worker for CF Workers, node for testing
-  -sENVIRONMENT=worker,node
+  # CF Workers: web+worker only, strip Node.js detection (createRequire etc.)
+  -sENVIRONMENT=web,worker
+  # Eliminate new Function()/eval() — CF Workers blocks dynamic code generation
+  -sDYNAMIC_EXECUTION=0
   -sFILESYSTEM=0
   -sINVOKE_RUN=0
   -sEXIT_RUNTIME=0
