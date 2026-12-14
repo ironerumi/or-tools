@@ -24,7 +24,7 @@
 #include <emscripten/emscripten.h>
 
 #include "ortools/linear_solver/linear_solver.pb.h"
-#include "ortools/linear_solver/solve_mp_model.h"
+#include "ortools/linear_solver/proto_solver/glop_proto_solver.h"
 #include "ortools/sat/cp_model.pb.h"
 #include "ortools/sat/cp_model_checker.h"
 #include "ortools/sat/cp_model_solver.h"
@@ -69,6 +69,12 @@ void ApplyWasmDefaults(SatParameters* params) {
 
 // Solve a CP-SAT model. Input: serialized CpModelProto bytes.
 // Output: serialized CpSolverResponse bytes.
+//
+// NOTE: CpSolverResponse.wall_time is always 0 on Cloudflare Workers.
+// The internal WallTimer uses absl::GetCurrentTimeNanos() → clock_gettime()
+// → Emscripten WASI shim → Date.now(), which CF Workers freezes during
+// synchronous execution ("returns the time of the last I/O").
+// Measure wall time in JS instead: Date.now() before/after this call.
 std::string SolveCpModel(const std::string& model_bytes) {
   CpModelProto model;
   if (!model.ParseFromString(model_bytes)) {
@@ -141,7 +147,7 @@ std::string SolveLinearModel(const std::string& model_bytes) {
   request.set_solver_type(MPModelRequest::GLOP_LINEAR_PROGRAMMING);
 
   MPSolutionResponse response =
-      operations_research::SolveMPModel(std::move(request));
+      operations_research::GlopSolveProto(std::move(request));
 
   std::string output;
   response.SerializeToString(&output);

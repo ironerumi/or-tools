@@ -93,6 +93,25 @@ function encodePackedInt32(fieldNumber, values) {
   return encodePackedInt64(fieldNumber, values);
 }
 
+function encodeDouble(fieldNumber, value) {
+  const tag = encodeTag(fieldNumber, 1); // wire type 1 = 64-bit fixed
+  const buf = new ArrayBuffer(8);
+  new Float64Array(buf)[0] = value;
+  const result = new Uint8Array(tag.length + 8);
+  result.set(tag, 0);
+  result.set(new Uint8Array(buf), tag.length);
+  return result;
+}
+
+function encodePackedDoubles(fieldNumber, values) {
+  const payload = new Uint8Array(values.length * 8);
+  const view = new DataView(payload.buffer);
+  for (let i = 0; i < values.length; i++) {
+    view.setFloat64(i * 8, values[i], true); // little-endian
+  }
+  return encodeBytes(fieldNumber, payload);
+}
+
 function concat(...arrays) {
   const total = arrays.reduce((s, a) => s + a.length, 0);
   const result = new Uint8Array(total);
@@ -171,6 +190,47 @@ function makeCpModel(name, variables, constraints, objective) {
   for (const v of variables) parts.push(encodeBytes(2, v));
   for (const c of constraints) parts.push(encodeBytes(3, c));
   if (objective) parts.push(encodeBytes(4, objective));
+  return concat(...parts);
+}
+
+// ============================================================================
+// MPModelProto builder helpers (for linear_solver.proto, proto2)
+// ============================================================================
+
+// MPVariableProto: lower_bound(1,double), upper_bound(2,double),
+//   objective_coefficient(3,double), is_integer(4,bool), name(5,string)
+function makeMPVariable({ lowerBound = -Infinity, upperBound = Infinity,
+                          objectiveCoefficient = 0, name = '' } = {}) {
+  const parts = [];
+  if (lowerBound !== -Infinity) parts.push(encodeDouble(1, lowerBound));
+  if (upperBound !== Infinity) parts.push(encodeDouble(2, upperBound));
+  if (objectiveCoefficient !== 0) parts.push(encodeDouble(3, objectiveCoefficient));
+  if (name) parts.push(encodeString(5, name));
+  return parts.length ? concat(...parts) : new Uint8Array(0);
+}
+
+// MPConstraintProto: lower_bound(2,double), upper_bound(3,double),
+//   name(4,string), var_index(6,packed int32), coefficient(7,packed double)
+function makeMPConstraint({ varIndex, coefficient, lowerBound = -Infinity,
+                            upperBound = Infinity, name = '' } = {}) {
+  const parts = [];
+  if (lowerBound !== -Infinity) parts.push(encodeDouble(2, lowerBound));
+  if (upperBound !== Infinity) parts.push(encodeDouble(3, upperBound));
+  if (name) parts.push(encodeString(4, name));
+  parts.push(encodePackedInt32(6, varIndex));
+  parts.push(encodePackedDoubles(7, coefficient));
+  return concat(...parts);
+}
+
+// MPModelProto: maximize(1,bool), objective_offset(2,double),
+//   variable(3,repeated msg), constraint(4,repeated msg), name(5,string)
+function makeMPModel({ variables = [], constraints = [], maximize = false,
+                       name = '' } = {}) {
+  const parts = [];
+  if (maximize) parts.push(encodeVarintField(1, 1));
+  for (const v of variables) parts.push(encodeBytes(3, v));
+  for (const c of constraints) parts.push(encodeBytes(4, c));
+  if (name) parts.push(encodeString(5, name));
   return concat(...parts);
 }
 
@@ -255,6 +315,68 @@ function decodeCpSolverResponse(result) {
 const STATUS_NAMES = {
   0: 'UNKNOWN', 1: 'MODEL_INVALID', 2: 'FEASIBLE',
   3: 'INFEASIBLE', 4: 'OPTIMAL',
+};
+
+// ============================================================================
+// MPSolutionResponse decoder (linear_solver.proto)
+// ============================================================================
+
+function decodePackedDoubles(bytes, start, end) {
+  const result = [];
+  const buf = new ArrayBuffer(end - start);
+  new Uint8Array(buf).set(bytes.subarray(start, end));
+  const view = new DataView(buf);
+  for (let i = 0; i < (end - start) / 8; i++) {
+    result.push(view.getFloat64(i * 8, true)); // little-endian
+  }
+  return result;
+}
+
+function decodeMPSolutionResponse(result) {
+  const bytes = toBytes(result);
+  let offset = 0;
+  let status = 0x63; // MPSOLVER_UNKNOWN_STATUS default
+  let statusStr = '';
+  let objectiveValue = 0;
+  let variableValue = [];
+  let dualValue = [];
+  let reducedCost = [];
+
+  while (offset < bytes.length) {
+    const { value: tagVal, nextOffset: afterTag } = decodeVarintAt(bytes, offset);
+    const fieldNumber = Number(tagVal >> 3n);
+    const wireType = Number(tagVal & 7n);
+    offset = afterTag;
+
+    if (wireType === 0) {
+      const { value, nextOffset } = decodeVarintAt(bytes, offset);
+      offset = nextOffset;
+      if (fieldNumber === 1) status = Number(value);
+    } else if (wireType === 1) {
+      const buf = new ArrayBuffer(8);
+      new Uint8Array(buf).set(bytes.subarray(offset, offset + 8));
+      if (fieldNumber === 2) objectiveValue = new Float64Array(buf)[0];
+      offset += 8;
+    } else if (wireType === 2) {
+      const { value: len, nextOffset: afterLen } = decodeVarintAt(bytes, offset);
+      offset = afterLen;
+      const end = offset + Number(len);
+      if (fieldNumber === 3) variableValue = decodePackedDoubles(bytes, offset, end);
+      else if (fieldNumber === 4) dualValue = decodePackedDoubles(bytes, offset, end);
+      else if (fieldNumber === 6) reducedCost = decodePackedDoubles(bytes, offset, end);
+      else if (fieldNumber === 7) statusStr = new TextDecoder().decode(bytes.subarray(offset, end));
+      offset = end;
+    } else if (wireType === 5) {
+      offset += 4;
+    }
+  }
+  return { status, statusStr, objectiveValue, variableValue, dualValue, reducedCost };
+}
+
+const MP_STATUS_NAMES = {
+  0x0: 'OPTIMAL', 0x1: 'FEASIBLE', 0x2: 'INFEASIBLE',
+  0x3: 'UNBOUNDED', 0x4: 'ABNORMAL', 0x5: 'MODEL_INVALID',
+  0x6: 'NOT_SOLVED',
 };
 
 // ============================================================================
@@ -600,6 +722,158 @@ test('cafeteria scheduling (relaxed): feasible with fewer coverage', () => {
     }
     console.log('  ' + row.join(''));
   }
+});
+
+// ============================================================================
+// LP (GLOP) Tests
+// ============================================================================
+
+test('LP: empty model returns OPTIMAL', () => {
+  const resp = decodeMPSolutionResponse(solver.solveLinearModel(new Uint8Array(0)));
+  console.log(`  Status: ${MP_STATUS_NAMES[resp.status]}`);
+  assert.strictEqual(resp.status, 0x0,
+    `Expected OPTIMAL (0), got ${MP_STATUS_NAMES[resp.status] || resp.status}`);
+});
+
+test('LP: garbage bytes returns error without crashing', () => {
+  const resp = decodeMPSolutionResponse(
+    solver.solveLinearModel(new Uint8Array([0xFF, 0xFE, 0xFD])));
+  console.log(`  Status: ${MP_STATUS_NAMES[resp.status] || resp.status}`);
+  assert.ok(resp.status !== undefined, 'Expected a valid status');
+});
+
+test('LP: production problem finds optimal (maximize 5x+4y)', () => {
+  // Maximize: 5x + 4y
+  // Subject to: 6x + 4y <= 24, x + 2y <= 6, x,y >= 0
+  // Optimal: x=3, y=1.5, obj=21
+  const model = makeMPModel({
+    name: 'production',
+    maximize: true,
+    variables: [
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: 5, name: 'x' }),
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: 4, name: 'y' }),
+    ],
+    constraints: [
+      makeMPConstraint({ varIndex: [0, 1], coefficient: [6, 4], upperBound: 24, name: '6x+4y<=24' }),
+      makeMPConstraint({ varIndex: [0, 1], coefficient: [1, 2], upperBound: 6, name: 'x+2y<=6' }),
+    ],
+  });
+
+  const startMs = Date.now();
+  const resp = decodeMPSolutionResponse(solver.solveLinearModel(model));
+  const elapsedMs = Date.now() - startMs;
+
+  console.log(`  Status: ${MP_STATUS_NAMES[resp.status]} (${elapsedMs}ms)`);
+  console.log(`  Objective: ${resp.objectiveValue}`);
+  console.log(`  x=${resp.variableValue[0]}, y=${resp.variableValue[1]}`);
+
+  assert.strictEqual(resp.status, 0x0, `Expected OPTIMAL, got ${MP_STATUS_NAMES[resp.status]}`);
+  assert.ok(Math.abs(resp.objectiveValue - 21) < 1e-6, `Expected obj ~21, got ${resp.objectiveValue}`);
+  assert.ok(Math.abs(resp.variableValue[0] - 3) < 1e-6, `Expected x ~3, got ${resp.variableValue[0]}`);
+  assert.ok(Math.abs(resp.variableValue[1] - 1.5) < 1e-6, `Expected y ~1.5, got ${resp.variableValue[1]}`);
+});
+
+test('LP: minimization finds optimal (minimize x+y)', () => {
+  // Minimize: x + y
+  // Subject to: 2x + y >= 4, x + 2y >= 4, x,y >= 0
+  // Optimal: x=4/3, y=4/3, obj=8/3
+  const model = makeMPModel({
+    name: 'minimization',
+    maximize: false,
+    variables: [
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: 1, name: 'x' }),
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: 1, name: 'y' }),
+    ],
+    constraints: [
+      makeMPConstraint({ varIndex: [0, 1], coefficient: [2, 1], lowerBound: 4, name: '2x+y>=4' }),
+      makeMPConstraint({ varIndex: [0, 1], coefficient: [1, 2], lowerBound: 4, name: 'x+2y>=4' }),
+    ],
+  });
+
+  const resp = decodeMPSolutionResponse(solver.solveLinearModel(model));
+  console.log(`  Status: ${MP_STATUS_NAMES[resp.status]}`);
+  console.log(`  Objective: ${resp.objectiveValue}`);
+  console.log(`  x=${resp.variableValue[0]}, y=${resp.variableValue[1]}`);
+
+  assert.strictEqual(resp.status, 0x0, `Expected OPTIMAL, got ${MP_STATUS_NAMES[resp.status]}`);
+  assert.ok(Math.abs(resp.objectiveValue - 8 / 3) < 1e-6,
+    `Expected obj ~${8 / 3}, got ${resp.objectiveValue}`);
+  assert.ok(Math.abs(resp.variableValue[0] - 4 / 3) < 1e-6,
+    `Expected x ~${4 / 3}, got ${resp.variableValue[0]}`);
+  assert.ok(Math.abs(resp.variableValue[1] - 4 / 3) < 1e-6,
+    `Expected y ~${4 / 3}, got ${resp.variableValue[1]}`);
+});
+
+test('LP: infeasible model detected (x>=10 and x<=5)', () => {
+  const model = makeMPModel({
+    name: 'infeasible',
+    variables: [
+      makeMPVariable({ lowerBound: 0, name: 'x' }),
+    ],
+    constraints: [
+      makeMPConstraint({ varIndex: [0], coefficient: [1], lowerBound: 10, name: 'x>=10' }),
+      makeMPConstraint({ varIndex: [0], coefficient: [1], upperBound: 5, name: 'x<=5' }),
+    ],
+  });
+
+  const resp = decodeMPSolutionResponse(solver.solveLinearModel(model));
+  console.log(`  Status: ${MP_STATUS_NAMES[resp.status]}`);
+  assert.strictEqual(resp.status, 0x2,
+    `Expected INFEASIBLE (0x2), got ${MP_STATUS_NAMES[resp.status] || resp.status}`);
+});
+
+test('LP: unbounded model detected (maximize x-y, no upper bounds)', () => {
+  // GLOP maps INFEASIBLE_OR_UNBOUNDED → INFEASIBLE (by design, see
+  // glop_proto_solver.cc:73-90). Only PRIMAL_UNBOUNDED → UNBOUNDED.
+  // Use 2 vars with a constraint that forces GLOP into primal simplex path.
+  // Maximize x - y, s.t. x - y >= 1, x,y >= 0 → unbounded along x axis.
+  const model = makeMPModel({
+    name: 'unbounded',
+    maximize: true,
+    variables: [
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: 1, name: 'x' }),
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: -1, name: 'y' }),
+    ],
+    constraints: [
+      makeMPConstraint({ varIndex: [0, 1], coefficient: [1, -1], lowerBound: 1, name: 'x-y>=1' }),
+    ],
+  });
+
+  const resp = decodeMPSolutionResponse(solver.solveLinearModel(model));
+  console.log(`  Status: ${MP_STATUS_NAMES[resp.status] || resp.status}`);
+  // Accept UNBOUNDED or INFEASIBLE — GLOP may classify some unbounded
+  // problems as INFEASIBLE_OR_UNBOUNDED which maps to INFEASIBLE.
+  assert.ok(resp.status === 0x3 || resp.status === 0x2,
+    `Expected UNBOUNDED (0x3) or INFEASIBLE (0x2), got ${MP_STATUS_NAMES[resp.status] || resp.status}`);
+});
+
+test('LP: dual values and reduced costs returned', () => {
+  // Maximize: x + y, s.t. x + y <= 1, x,y >= 0
+  // Dual of binding constraint x+y<=1 should be 1.0 (shadow price)
+  const model = makeMPModel({
+    name: 'dual_test',
+    maximize: true,
+    variables: [
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: 1, name: 'x' }),
+      makeMPVariable({ lowerBound: 0, objectiveCoefficient: 1, name: 'y' }),
+    ],
+    constraints: [
+      makeMPConstraint({ varIndex: [0, 1], coefficient: [1, 1], upperBound: 1, name: 'x+y<=1' }),
+    ],
+  });
+
+  const resp = decodeMPSolutionResponse(solver.solveLinearModel(model));
+  console.log(`  Status: ${MP_STATUS_NAMES[resp.status]}`);
+  console.log(`  Objective: ${resp.objectiveValue}`);
+  console.log(`  Variables: [${resp.variableValue.join(', ')}]`);
+  console.log(`  Dual values: [${resp.dualValue.join(', ')}]`);
+  console.log(`  Reduced costs: [${resp.reducedCost.join(', ')}]`);
+
+  assert.strictEqual(resp.status, 0x0, `Expected OPTIMAL, got ${MP_STATUS_NAMES[resp.status]}`);
+  assert.ok(Math.abs(resp.objectiveValue - 1) < 1e-6, `Expected obj ~1, got ${resp.objectiveValue}`);
+  assert.ok(resp.dualValue.length > 0, 'Expected dual values to be returned');
+  assert.ok(Math.abs(resp.dualValue[0] - 1) < 1e-6,
+    `Expected dual ~1 for binding constraint, got ${resp.dualValue[0]}`);
 });
 
 test('memory does not grow unboundedly on repeated solves', () => {

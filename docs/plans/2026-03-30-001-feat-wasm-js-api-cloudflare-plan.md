@@ -420,3 +420,56 @@ Module initialization (once per DO lifecycle):
 - CF Workers WASM: https://developers.cloudflare.com/workers/runtime-apis/webassembly/javascript/
 - protobuf-es: https://github.com/bufbuild/protobuf-es
 - Emscripten CF Workers pattern: https://github.com/robertaboukhalil/cf-workers-emscripten
+
+## Session Log — 2026-03-30
+
+### Decisions
+| Decision | Chosen | Rejected | Why |
+|----------|--------|----------|-----|
+| Target runtime | Cloudflare Durable Objects (JS/TS API) | Pyodide (Python in browser) | No Python runtime overhead (~10MB+), simpler packaging, user doesn't need Python specifically |
+| interleave_search on Emscripten | Patch `cp_model_solver.cc` to remove `#if ORTOOLS_TARGET_OS_SUPPORTS_THREADS` guards | Accept pure B&B only (10-100x degradation) | The guards are conservative — all subsolver classes compile fine on Emscripten (absl::Mutex stubbed to no-op). Recovers full portfolio search (LNS, feasibility jump, RINS/RENS) via SequentialLoop |
+| Link target | Monolithic `ortools::ortools` with LTO | Minimal CMake target (sat/ + glop/ only) | Binary is 6.8 MB raw / 2.5 MB gzip'd — well under 10 MB CF limit. LTO effectively eliminates dead code |
+| `-fno-rtti` | Dropped | Enabled | Full protobuf (`libprotobuf`, not lite) uses `dynamic_cast`. Link would fail |
+| Embind return type | Latin-1 string (via `EMBIND_STD_STRING_IS_UTF8=0`) | ArrayBuffer | Embind auto-converts std::string to Latin-1 JS string; consumers use `charCodeAt()` to extract bytes |
+| `-sENVIRONMENT` | `worker,node` | `web,node` | CF Workers are service workers, not browsers. Perplexity confirmed `worker` is more accurate |
+| Docker base | Ubuntu 24.04 + emsdk | Archlinux | Archlinux has no ARM64 images; Ubuntu runs natively on Apple Silicon |
+
+### Files Modified
+- `ortools/sat/cp_model_solver.cc` — removed `#if ORTOOLS_TARGET_OS_SUPPORTS_THREADS` guards (lines 1217-2225, 3037-3045) to enable interleave_search on WASM
+- `ortools/wasm/solver_embind.cc` — Embind wrapper: solveCpModel, solveCpModelWithParams, solveLinearModel, solverVersion, getMemoryUsage. Input validation via ParseFromString + ValidateCpModel. Default interleave_search=true, log_to_stdout=false
+- `ortools/wasm/CMakeLists.txt` — CMake WASM target with Emscripten flags (-Os, -flto, -fno-exceptions, -lembind, -sMODULARIZE=1, -sEXPORT_ES6=1, etc.)
+- `CMakeLists.txt` — added `if(EMSCRIPTEN) add_subdirectory(ortools/wasm)` after `include(cpp)`
+- `cmake/docker/web/Dockerfile` — rewritten with Ubuntu 24.04 + emsdk (ARM64 compatible), binaryen, size reporting
+- `.github/workflows/amd64_web.yml` — CI workflow: build, extract artifacts, run Node.js tests, upload artifacts
+- `ortools/wasm/npm/` — package.json, index.mjs (instantiateWasm wrapper), index.d.ts, README.md, proto files (cp_model, sat_parameters, linear_solver, optional_boolean)
+- `ortools/wasm/test/solve_test.mjs` — 7 tests: version, memory, empty/garbage input, cafeteria scheduling (INFEASIBLE + OPTIMAL), memory leak check
+- `docs/brainstorms/2026-03-30-ortools-wasm-js-api-requirements.md` — requirements doc
+- `docs/plans/2026-03-30-001-feat-wasm-js-api-cloudflare-plan.md` — implementation plan
+
+### Session Export
+- No session export
+
+### Linear Status
+- N/A
+
+## Session Log — 2026-04-06
+
+### Decisions
+| Decision | Chosen | Rejected | Why |
+|----------|--------|----------|-----|
+| LP entry point | `GlopSolveProto()` direct call | `SolveMPModel()` via factory | `SolveMPModel()` relies on factory registration via static initializer in `glop_interface.cc`. Emscripten linker strips unreferenced TUs, removing the registration. `GlopSolveProto()` bypasses the factory entirely — same signature, drop-in replacement |
+
+### Files Modified
+- `ortools/wasm/solver_embind.cc` — replaced `#include "ortools/linear_solver/solve_mp_model.h"` with `#include "ortools/linear_solver/proto_solver/glop_proto_solver.h"`, changed `SolveMPModel()` to `GlopSolveProto()`
+- `ortools/wasm/test/solve_test.mjs` — added 7 LP test cases (empty, garbage, maximization, minimization, infeasible, unbounded, dual values), MPModelProto encoder helpers, MPSolutionResponse decoder
+
+### Key Finding
+GLOP maps `INFEASIBLE_OR_UNBOUNDED` → `MPSOLVER_INFEASIBLE` by design (see `glop_proto_solver.cc:66-103`). Tests accept both statuses for unbounded models.
+
+### Open / Next
+- **Integrate into claudeflare app**: copy `ortools_wasm.mjs` + `ortools_wasm.wasm` into the Cloudflare project, wire up the `instantiateWasm` pattern in the DO constructor, test with miniflare
+- **Generate protobuf-es types**: run `buf generate` against the shipped `.proto` files to get TypeScript types for constructing CpModelProto/SatParameters in the app
+- **Test interleave_search with larger models**: the cafeteria test is small (105 vars). Test with 1000+ variable scheduling models to verify the portfolio search strategy improves solution quality vs pure B&B
+- **Measure cold start latency**: instantiate the WASM module in a real DO and measure activation time (target: <1000ms)
+- **Consider publishing npm package**: currently the package is local; if reusable, publish to npm as `ortools-wasm`
+- **Docker image cleanup**: `ortools:web_build` is 5.16 GB; run `docker image rm ortools:web_build` when done
